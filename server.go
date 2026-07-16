@@ -364,9 +364,8 @@ func (s *Server) handleQuery(msg *Message, from *net.UDPAddr) {
 	for _, q := range msg.Questions {
 		ln := lowerName(normalizeName(q.Name))
 		qType := q.Type
-		qClass := q.Class & ^cacheFlushBit
 
-		// #12: Reverse address mapping (RFC 6762 §4 + §6762).
+		// #12: Reverse address mapping (RFC 6762 §4).
 		// Handle queries for X.X.X.X.in-addr.arpa. or x.x.x.x.ip6.arpa.
 		if reversePTR := s.handleReverseMapping(q); reversePTR != nil {
 			if !inKnownAnswers(reversePTR, msg.Answers) {
@@ -457,8 +456,6 @@ func (s *Server) handleQuery(msg *Message, from *net.UDPAddr) {
 				}
 			}
 		}
-
-		_ = qClass
 	}
 
 	responseRecords := answerRecords
@@ -505,12 +502,14 @@ func (s *Server) handleQuery(msg *Message, from *net.UDPAddr) {
 // handleResponse processes an incoming mDNS response (RFC 6762 §7, §10).
 func (s *Server) handleResponse(msg *Message, from *net.UDPAddr) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	// Process all records: answers + additionals (both get cached).
 	var allRecords []*ResourceRecord
 	allRecords = append(allRecords, msg.Answers...)
 	allRecords = append(allRecords, msg.Additionals...)
+
+	var conflicts []*registeredService
+	conflictSeen := make(map[*registeredService]bool)
 
 	// First pass: update cache (so all related records are available
 	// before browsers try to resolve instances).
@@ -520,7 +519,12 @@ func (s *Server) handleResponse(msg *Message, from *net.UDPAddr) {
 			s.log("goodbye: %s", rr)
 			continue
 		}
-		s.detectConflictLocked(rr, from)
+		for _, rs := range s.detectConflictLocked(rr, from) {
+			if !conflictSeen[rs] {
+				conflicts = append(conflicts, rs)
+				conflictSeen[rs] = true
+			}
+		}
 		s.cache.Upsert(rr, from.IP)
 		// BUG-9: Clear passive observation tracking — we got a response.
 		s.passiveMu.Lock()
@@ -536,6 +540,16 @@ func (s *Server) handleResponse(msg *Message, from *net.UDPAddr) {
 		} else {
 			s.notifyAddition(rr)
 		}
+	}
+	s.mu.Unlock()
+
+	// Rename conflicting services after releasing s.mu.
+	// handleConflictRename acquires s.mu internally, so it must NOT be
+	// called while s.mu is held. Per RFC 6762 §9, we send goodbye for
+	// old records before re-probing with the new name.
+	for _, rs := range conflicts {
+		s.sendGoodbye(rs.records)
+		s.handleConflictRename(rs)
 	}
 }
 
@@ -652,11 +666,17 @@ func (s *Server) handleProbe(ns *ResourceRecord, from *net.UDPAddr) {
 
 // detectConflictLocked checks if a received record conflicts with our
 // announced services. Must be called with s.mu held.
+// Returns a list of services that have naming conflicts and need to be
+// renamed and re-probed (RFC 6762 §9). The caller must rename them
+// after releasing s.mu.
 // Note: We do NOT filter by source IP — see handleProbe comment.
 // We first check if any of our records exactly match (self-loopback);
 // only if none match do we check for conflict.
-func (s *Server) detectConflictLocked(rr *ResourceRecord, from *net.UDPAddr) {
+func (s *Server) detectConflictLocked(rr *ResourceRecord, from *net.UDPAddr) []*registeredService {
 	_ = from
+
+	var conflicts []*registeredService
+	seen := make(map[*registeredService]bool)
 
 	for _, rs := range s.services {
 		if rs.state != stateAnnounced {
@@ -683,9 +703,14 @@ func (s *Server) detectConflictLocked(rr *ResourceRecord, from *net.UDPAddr) {
 			}
 			if recordsConflict(ourRR, rr) {
 				s.log("conflict: received %s conflicts with our record", rr)
+				if !seen[rs] {
+					conflicts = append(conflicts, rs)
+					seen[rs] = true
+				}
 			}
 		}
 	}
+	return conflicts
 }
 
 // --- response sending ---
@@ -761,27 +786,6 @@ func (s *Server) sendResponseWithAdditional(answers, additionals []*ResourceReco
 		if _, err := s.conn.WriteTo(data, to); err != nil {
 			s.log("failed to send unicast response: %v", err)
 		}
-	}
-}
-
-func (s *Server) sendResponseUnicast(records []*ResourceRecord, to *net.UDPAddr) {
-	resp := &Message{
-		Header: Header{
-			Flags:   flagResponse | flagAuthoritative,
-			ANCount: uint16(len(records)),
-		},
-		Answers: records,
-	}
-	data, err := resp.Pack()
-	if err != nil {
-		s.log("failed to pack unicast response: %v", err)
-		return
-	}
-	if s.conn == nil {
-		return
-	}
-	if _, err := s.conn.WriteTo(data, to); err != nil {
-		s.log("failed to send unicast response: %v", err)
 	}
 }
 
@@ -1010,11 +1014,9 @@ func localIPs(interfaces []string) []net.IP {
 		return ipsForInterfaces(interfaces)
 	}
 
-	// Auto-detect: prefer the default-route interface.
+	// Auto-detect: prefer the default-route interface (IPv4 only).
 	if defaultIP := defaultRouteIPv4(); defaultIP != nil {
-		ips := []net.IP{defaultIP}
-		// Also include IPv6 addresses from the same interface for AAAA records.
-		return ips
+		return []net.IP{defaultIP}
 	}
 
 	// Fallback: all non-loopback addresses from active interfaces.

@@ -1,6 +1,7 @@
 package mdns
 
 import (
+	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -30,8 +31,7 @@ type Browser struct {
 	instances map[string]*ServiceInstanceInfo // instance name → info
 	listeners []chan ServiceEvent
 
-	ctx    struct{}
-	cancel chan struct{}
+	cancel  chan struct{}
 	wg     sync.WaitGroup
 	running bool
 }
@@ -288,7 +288,7 @@ func randIntNRange(n int) int {
 	if n <= 0 {
 		return 0
 	}
-	return int(time.Now().UnixNano()) % n
+	return rand.IntN(n)
 }
 
 // Stop stops browsing and unregisters from the server.

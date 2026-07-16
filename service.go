@@ -63,10 +63,11 @@ func (s *Server) UnregisterService(svc *ServiceInstance) error {
 		return fmt.Errorf("mdns: service %q is not registered", svc.InstanceName())
 	}
 	delete(s.services, instanceName)
+	wasAnnounced := rs.state == stateAnnounced
 	s.mu.Unlock()
 
 	// Send goodbye if the service was announced.
-	if rs.state == stateAnnounced {
+	if wasAnnounced {
 		s.sendGoodbye(rs.records)
 	}
 

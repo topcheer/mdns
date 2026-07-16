@@ -54,9 +54,7 @@ func (c *Cache) Upsert(rr *ResourceRecord, from net.IP) bool {
 	existing := c.records[key]
 
 	// If cache-flush bit is set, remove all existing records of this type
-	// that came from a different source IP.  (RFC 6762 §10.2)
-	// If cache-flush bit is set, remove all existing records of this type
-	// for this name (RFC 6762 §10.2).  The authoritative source is updating
+	// for this name (RFC 6762 §10.2). The authoritative source is updating
 	// its records, so all old records are stale.
 	if rr.CacheFlush {
 		existing = nil
