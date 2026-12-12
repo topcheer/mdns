@@ -16,23 +16,23 @@ type ServiceEvent struct {
 
 // EventAdd and EventRemove indicate whether a service appeared or disappeared.
 const (
-	EventAdd = 1
+	EventAdd    = 1
 	EventRemove = 2
 )
 
 // Browser discovers service instances of a given type on the network.
 // It sends periodic multicast queries and collects responses.
 type Browser struct {
-	server     *Server
+	server      *Server
 	serviceType string // full service type domain, e.g. "_http._tcp.local."
-	domain     string
+	domain      string
 
 	mu        sync.RWMutex
 	instances map[string]*ServiceInstanceInfo // instance name → info
 	listeners []chan ServiceEvent
 
 	cancel  chan struct{}
-	wg     sync.WaitGroup
+	wg      sync.WaitGroup
 	running bool
 }
 
@@ -184,9 +184,9 @@ func (b *Browser) sendQueryMultipacket(q *Question, knownAnswers []*ResourceReco
 	// First packet: query + TC=1 + as many answers as fit.
 	firstMsg := &Message{
 		Header: Header{
-			QDCount:          1,
-			ANCount:          0, // will be set after packing
-			Flags:            flagTruncation, // TC=1
+			QDCount: 1,
+			ANCount: 0,              // will be set after packing
+			Flags:   flagTruncation, // TC=1
 		},
 		Questions: []*Question{q},
 	}
@@ -234,7 +234,7 @@ func (b *Browser) sendQueryMultipacket(q *Question, knownAnswers []*ResourceReco
 		contMsg := &Message{
 			Header: Header{
 				ANCount: uint16(end - i),
-				Flags:  flags,
+				Flags:   flags,
 			},
 			Answers: remaining[i:end],
 		}
@@ -246,40 +246,78 @@ func (b *Browser) sendQueryMultipacket(q *Question, knownAnswers []*ResourceReco
 	}
 }
 
-// refreshExpiringRecords sends targeted queries for records that are
-// approaching expiry (RFC 6762 §5.2). Records are refreshed when their
-// remaining TTL drops below 20% of the original value.
+// refreshExpiringRecords sends, for every known instance whose records are
+// missing or approaching expiry, one query carrying all the questions needed
+// to refresh them (RFC 6762 §5.2).
 func (b *Browser) refreshExpiringRecords() {
 	b.mu.RLock()
-	var toRefresh []string
+	var perInstance [][]*Question
 	for _, info := range b.instances {
-		fullName := info.Name + "." + b.serviceType
-		srvKey := rrKey(fullName, TypeSRV)
-		remaining := b.server.cache.RecordRemainingTTL(srvKey)
-		original := b.server.cache.RecordOriginalTTL(srvKey)
-		if original > 0 && remaining > 0 {
-			// Refresh when remaining TTL drops below 20% of original (80% consumed).
-			if remaining <= original/5 {
-				toRefresh = append(toRefresh, fullName)
-			}
+		if qs := b.instanceRefreshQuestionsLocked(info); len(qs) > 0 {
+			perInstance = append(perInstance, qs)
 		}
 	}
 	b.mu.RUnlock()
 
-	// Send targeted SRV queries for expiring records.
-	for _, name := range toRefresh {
-		q := &Question{
-			Name:  name,
-			Type:  TypeSRV,
-			Class: ClassIN,
-		}
-		msg := &Message{
-			Header:    Header{QDCount: 1},
-			Questions: []*Question{q},
-		}
-		if data, err := msg.Pack(); err == nil {
-			b.server.conn.WriteMulticast(data)
-		}
+	for _, qs := range perInstance {
+		b.sendQuestions(qs)
+	}
+}
+
+// instanceRefreshQuestionsLocked returns the questions to send in order to
+// complete or refresh the records of one instance, or nil when nothing is
+// missing and nothing is approaching expiry. The browser lock must be held
+// so that info is read consistently.
+//
+// A record counts as approaching expiry once 80% of its TTL has elapsed
+// (RFC 6762 §5.2). A record that is not in the cache at all is requested
+// too: the additional section that should have carried it may have been
+// dropped, and an instance that is never asked about is never completed.
+// The host's address records are requested together with the SRV record,
+// since answers to SRV queries do not carry them.
+func (b *Browser) instanceRefreshQuestionsLocked(info *ServiceInstanceInfo) []*Question {
+	cache := b.server.cache
+	fullName := normalizeName(info.Name + "." + b.serviceType)
+
+	needed := func(rrType uint16) bool {
+		key := rrKey(fullName, rrType)
+		remaining := cache.RecordRemainingTTL(key)
+		return remaining == 0 || remaining <= cache.RecordOriginalTTL(key)/5
+	}
+	if !needed(TypeSRV) && !needed(TypeTXT) {
+		return nil
+	}
+
+	questions := []*Question{
+		{Name: fullName, Type: TypeSRV, Class: ClassIN},
+		{Name: fullName, Type: TypeTXT, Class: ClassIN},
+	}
+	if info.Host != "" {
+		host := normalizeName(info.Host)
+		questions = append(questions,
+			&Question{Name: host, Type: TypeA, Class: ClassIN},
+			&Question{Name: host, Type: TypeAAAA, Class: ClassIN},
+		)
+	}
+	return questions
+}
+
+// sendQuestions sends one multicast query carrying all the questions.
+func (b *Browser) sendQuestions(questions []*Question) {
+	if len(questions) == 0 || b.server.conn == nil {
+		return
+	}
+	msg := &Message{
+		Header:    Header{QDCount: uint16(len(questions))},
+		Questions: questions,
+	}
+	data, err := msg.Pack()
+	if err != nil {
+		b.server.log("browse: failed to pack query: %v", err)
+		return
+	}
+	if err := b.server.conn.WriteMulticast(data); err != nil {
+		b.server.log("browse: failed to send query: %v", err)
 	}
 }
 
@@ -337,11 +375,11 @@ func (b *Browser) handlePTR(rr *ResourceRecord) {
 	instanceName := normalizeName(rr.Target)
 
 	b.mu.RLock()
-	if _, exists := b.instances[lowerName(instanceName)]; exists {
-		b.mu.RUnlock()
+	_, exists := b.instances[lowerName(instanceName)]
+	b.mu.RUnlock()
+	if exists {
 		return // already known
 	}
-	b.mu.RUnlock()
 
 	// Look up SRV and TXT records in cache to build the full info.
 	info := b.resolveInstance(instanceName)
@@ -357,16 +395,22 @@ func (b *Browser) handlePTR(rr *ResourceRecord) {
 	b.mu.Lock()
 	b.instances[lowerName(instanceName)] = info
 	listeners := b.listeners
-	b.mu.Unlock()
-
 	// Notify listeners with a snapshot copy (avoid data race with later updates).
 	snapshot := copyServiceInstanceInfo(info)
+	questions := b.instanceRefreshQuestionsLocked(info)
+	b.mu.Unlock()
+
 	for _, ch := range listeners {
 		select {
 		case ch <- ServiceEvent{Action: EventAdd, Instance: snapshot}:
 		default:
 		}
 	}
+
+	// The announcement did not carry everything the instance consists of
+	// (RFC 6763 §4.1): ask for the missing records instead of waiting for
+	// them to arrive on their own.
+	b.sendQuestions(questions)
 }
 
 // updateInstancesFromRecord updates any known instances affected by a
@@ -503,15 +547,81 @@ func (b *Browser) resolveInstance(instanceName string) *ServiceInstanceInfo {
 	return info
 }
 
-// Instances returns all currently known service instances.
+// Instances returns all currently known service instances. An instance whose
+// records have all expired is not known anymore and is left out, even if the
+// periodic sweep has not dropped it yet.
+//
+// The returned infos are snapshots: later record updates change the browser's
+// own copy, not the ones already handed out.
 func (b *Browser) Instances() []*ServiceInstanceInfo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	var result []*ServiceInstanceInfo
 	for _, info := range b.instances {
-		result = append(result, info)
+		if b.instanceValidLocked(info) {
+			result = append(result, copyServiceInstanceInfo(info))
+		}
 	}
 	return result
+}
+
+// instanceValidLocked reports whether the cache still holds a record backing
+// the instance: its SRV or TXT record, or — for an instance that was only
+// announced by PTR so far — the PTR record itself. The browser lock must be
+// held.
+func (b *Browser) instanceValidLocked(info *ServiceInstanceInfo) bool {
+	cache := b.server.cache
+	fullName := rrKey(info.Name+"."+b.serviceType, TypeSRV).Name
+	srvKey := CacheKey{Name: fullName, Type: TypeSRV}
+	txtKey := CacheKey{Name: fullName, Type: TypeTXT}
+	if cache.HasValidRecord(srvKey) || cache.HasValidRecord(txtKey) {
+		return true
+	}
+	for _, rr := range cache.Lookup(rrKey(b.serviceType, TypePTR)) {
+		if lowerName(normalizeName(rr.Target)) == fullName {
+			return true
+		}
+	}
+	return false
+}
+
+// removeExpiredInstances drops the instances whose records have all expired
+// and tells the listeners. A host that goes away without a goodbye packet
+// sends no removal notification, so the browser has to notice the expiry
+// itself; otherwise it reports the instance for the life of the process
+// (RFC 6762 §10.1: a record MUST NOT be used once its TTL has expired).
+//
+// The browser lock must NOT be held.
+func (b *Browser) removeExpiredInstances() {
+	b.mu.Lock()
+	var removed []*ServiceInstanceInfo
+	for key, info := range b.instances {
+		if b.instanceValidLocked(info) {
+			continue
+		}
+		delete(b.instances, key)
+		removed = append(removed, copyServiceInstanceInfo(info))
+	}
+	listeners := b.listeners
+	b.mu.Unlock()
+
+	for _, info := range removed {
+		b.server.log("browse: %s expired without a goodbye packet", info.Name)
+		for _, ch := range listeners {
+			select {
+			case ch <- ServiceEvent{Action: EventRemove, Instance: info}:
+			default:
+			}
+		}
+	}
+
+	if len(removed) > 0 && b.server.conn != nil {
+		// Ask for the service type once more: an owner whose records merely
+		// went unanswered — as opposed to having gone away — is no longer
+		// in the known-answer list and announces itself again right away,
+		// instead of after the browsing backoff (up to an hour).
+		b.sendQuery()
+	}
 }
 
 // extractInstanceName extracts the human-readable instance name from the full
