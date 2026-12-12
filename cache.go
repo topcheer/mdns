@@ -9,8 +9,8 @@ import (
 
 // CacheKey uniquely identifies a cached record by name + type.
 type CacheKey struct {
-	Name  string // lowercase
-	Type  uint16
+	Name string // lowercase
+	Type uint16
 }
 
 // rrKey creates a cache key for a resource record.
@@ -156,6 +156,40 @@ func (c *Cache) Expire() int {
 			delete(c.records, key)
 		} else {
 			c.records[key] = filtered
+		}
+	}
+	return count
+}
+
+// ShortenExpiry cuts the lifetime of non-expired records under name to at
+// most ttl, leaving records that already expire sooner untouched. With
+// uniqueOnly, only records carrying the cache-flush bit (unique records,
+// RFC 6762 §10.2) are cut. It returns the number of records that were
+// shortened.
+//
+// The records' TTL field is left alone, so the original TTL stays known and
+// an answer from the owner later restores the record to its full lifetime.
+func (c *Cache) ShortenExpiry(name string, ttl time.Duration, uniqueOnly bool) int {
+	ln := lowerName(normalizeName(name))
+	now := time.Now()
+	limit := now.Add(ttl)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	count := 0
+	for key, recs := range c.records {
+		if key.Name != ln {
+			continue
+		}
+		for _, cr := range recs {
+			if uniqueOnly && !cr.rr.CacheFlush {
+				continue
+			}
+			if cr.expires.After(now) && cr.expires.After(limit) {
+				cr.expires = limit
+				count++
+			}
 		}
 	}
 	return count

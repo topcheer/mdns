@@ -230,14 +230,17 @@ func (s *Server) handlePassiveObservation() {
 		// Accelerate expiry by reducing TTL.
 		queryCount := s.passiveSeen[name]
 		if queryCount >= 3 && now.Sub(lastSeen) < 30*time.Second {
-			// Check if we have cached records for this name.
-			records := s.cache.LookupName(lowerName(name))
-			for _, rr := range records {
-				// If TTL > 10, reduce it to speed up expiry.
-				if rr.TTL > 10 {
-					s.log("passive observation: accelerating expiry for %s (seen %d queries without response)", name, queryCount)
-					rr.TTL = 10
-				}
+			// Cut the lifetime of the records we hold for this name, so
+			// they expire within 10 seconds instead of after their full
+			// TTL. The next maintenance pass queries them again; an owner
+			// that is still there answers and restores the full TTL.
+			//
+			// Only unique records are cut (RFC 6762 §10.2). For a shared
+			// record such as a service-type PTR, unanswered queries are
+			// normal: a responder stays silent while the querier lists
+			// its record as a known answer (RFC 6762 §7.1).
+			if s.cache.ShortenExpiry(name, 10*time.Second, true) > 0 {
+				s.log("passive observation: accelerating expiry for %s (seen %d queries without response)", name, queryCount)
 			}
 		}
 		// Clean up stale entries.
@@ -251,6 +254,9 @@ func (s *Server) handlePassiveObservation() {
 // trackPassiveQuery records that we've seen a query for a name, used for
 // passive observation (RFC 6762 §10.5). Called from handleQuery.
 func (s *Server) trackPassiveQuery(name string) {
+	// Names are keyed in their normalized form so that a query and the
+	// response clearing it match regardless of letter case.
+	name = lowerName(normalizeName(name))
 	s.passiveMu.Lock()
 	defer s.passiveMu.Unlock()
 	s.passiveSeen[name]++
@@ -283,6 +289,7 @@ func (s *Server) handleCacheMaintenance() {
 
 	for _, b := range browsers {
 		b.refreshExpiringRecords()
+		b.removeExpiredInstances()
 	}
 }
 
@@ -425,9 +432,15 @@ func (s *Server) handleQuery(msg *Message, from *net.UDPAddr) {
 			}
 		}
 
-		// Check host records (A/AAAA) — only after probing is complete.
+		// Answer with our own host records (A/AAAA) — only after probing is
+		// complete (RFC 6762 §8.1).
+		//
+		// Only records this server is authoritative for are sent (RFC 6762 §6).
+		// Records merely learned from other hosts are never relayed: their
+		// owner may have departed without a goodbye packet, and re-issuing
+		// them at their original TTL keeps them alive on the network forever.
 		if s.hostProbed.Load() {
-			for _, rr := range s.cache.LookupName(ln) {
+			for _, rr := range s.hostRecords {
 				if matchesQuestion(rr, q) && !inKnownAnswers(rr, msg.Answers) && !containsRR(answerRecords, rr) {
 					answerRecords = append(answerRecords, rr)
 					if rr.CacheFlush {
@@ -527,9 +540,10 @@ func (s *Server) handleResponse(msg *Message, from *net.UDPAddr) {
 		}
 		s.cache.Upsert(rr, from.IP)
 		// BUG-9: Clear passive observation tracking — we got a response.
+		seen := lowerName(normalizeName(rr.Name))
 		s.passiveMu.Lock()
-		delete(s.passiveSeen, rr.Name)
-		delete(s.passiveLast, rr.Name)
+		delete(s.passiveSeen, seen)
+		delete(s.passiveLast, seen)
 		s.passiveMu.Unlock()
 	}
 

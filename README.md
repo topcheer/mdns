@@ -195,7 +195,7 @@ if err := mdns.CheckMulticastRoute(); err != nil {
 | `Server.ResolveHost(ctx, host)` | Resolve hostname to IP addresses |
 | `Browser.Start()` | Begin browsing, returns event channel |
 | `Browser.Stop()` | Stop browsing |
-| `Browser.Instances()` | Get all currently known instances |
+| `Browser.Instances()` | Get all currently known instances (snapshots; instances whose records expired are left out) |
 | `Server.Cache()` | Access the record cache |
 | `Server.HostIPs()` | Get this host's IP addresses |
 | `LookupHost(ctx, host, port)` | One-shot hostname resolution |
@@ -208,12 +208,13 @@ if err := mdns.CheckMulticastRoute(); err != nil {
 | `.local.` domain, multicast addresses 224.0.0.251 / FF02::FB | §3 | ✅ |
 | One-Shot query with QU bit (unicast response) | §5.1, §5.4 | ✅ |
 | Exponential backoff browsing (1s → 2s → ... → 1h) | §5.2 | ✅ |
-| Cache maintenance queries at 80% TTL | §5.2 | ✅ |
+| Cache maintenance queries at 80% TTL (SRV, TXT and host A/AAAA) | §5.2 | ✅ |
 | Reverse address mapping (IPv4 `.in-addr.arpa.` + IPv6 `.ip6.arpa.`) | §4 | ✅ |
 | Unique record immediate response (<10ms) | §6 | ✅ |
 | Shared record random response delay (20–120ms) | §6 | ✅ |
 | NSEC negative responses | §6.1 | ✅ |
 | Additional records in PTR responses (SRV/TXT/A) | §6.2 | ✅ |
+| Authoritative answers only: records cached from other hosts are never relayed | §6 | ✅ |
 | Multicast rate limiting (1s per record) | §6 | ✅ |
 | Legacy unicast query support | §6.7 | ✅ |
 | Known-Answer Suppression with TTL ≥50% check | §7.1 | ✅ |
@@ -224,17 +225,23 @@ if err := mdns.CheckMulticastRoute(); err != nil {
 | Announcing (double-announce) | §8.3 | ✅ |
 | Conflict resolution with auto-rename | §9 | ✅ |
 | Goodbye (TTL=0) | §10.1 | ✅ |
+| Instances whose records expired without a goodbye packet are dropped from browsers | §10.1 | ✅ |
 | Cache-flush bit | §10.2 | ✅ |
 | Passive observation of failures | §10.5 | ✅ |
 | Source address verification (local subnet) | §11 | ✅ |
 | Packet validation (opcode=0, rcode=0) | §18.14 | ✅ |
 | DNS-SD service enumeration (`_services._dns-sd._udp`) | RFC 6763 | ✅ |
+| SRV/TXT queried on receipt of a PTR record without them | RFC 6763 §4.1 | ✅ |
 
 ### Design Choices
 
 - **IPv4 priority**: Service advertisement always puts IPv4 addresses first.
 - **Same-machine multi-instance**: Each instance auto-generates a unique hostname.
 - **Configurable port**: Default 53533 (standard mDNS uses 5353).
+- **No relaying**: A server answers only with records it is authoritative for. A host
+  that goes away without a goodbye packet (crash, kill, lost packet) therefore
+  disappears from every browser once its records expire — within a couple of
+  minutes — instead of being kept alive by the others.
 
 ## Demo Application
 

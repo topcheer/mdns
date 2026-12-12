@@ -52,6 +52,10 @@
 //   - TC bit multipacket queries (§7.2)
 //   - Exponential backoff browsing (§5.2)
 //   - Cache maintenance queries at 80% TTL (§5.2)
+//   - Authoritative answers only: records cached from other hosts are never
+//     relayed (§6)
+//   - Browsers drop instances whose records expired without a goodbye
+//     packet (§10.1)
 //   - One-shot queries with QU bit (§5.1, §5.4)
 //   - NSEC negative responses (§6.1)
 //   - Reverse address mapping IPv4+IPv6 (§4)

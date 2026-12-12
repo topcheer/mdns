@@ -41,9 +41,19 @@ func TestBrowserInstancesEmpty(t *testing.T) {
 
 func TestBrowserInstancesPopulated(t *testing.T) {
 	b := newTestBrowser("_http._tcp")
-	b.instances["svc1"] = &ServiceInstanceInfo{Name: "svc1", Port: 80}
-	b.instances["svc2"] = &ServiceInstanceInfo{Name: "svc2", Port: 443}
-	b.instances["svc3"] = &ServiceInstanceInfo{Name: "svc3", Port: 8080}
+	// Each known instance is backed by a valid SRV record in the cache.
+	for _, svc := range []struct {
+		name string
+		port uint16
+	}{{"svc1", 80}, {"svc2", 443}, {"svc3", 8080}} {
+		b.instances[svc.name] = &ServiceInstanceInfo{Name: svc.name, Port: svc.port}
+		b.server.cache.Upsert(&ResourceRecord{
+			Name: svc.name + "._http._tcp.local.", Type: TypeSRV, Class: ClassIN, TTL: 300,
+			Port: svc.port, Target: "host.local.",
+		}, nil)
+	}
+	// An entry whose records have all expired is not reported anymore.
+	b.instances["svc4"] = &ServiceInstanceInfo{Name: "svc4", Port: 8443}
 
 	got := b.Instances()
 	if len(got) != 3 {
@@ -59,6 +69,9 @@ func TestBrowserInstancesPopulated(t *testing.T) {
 		if !names[expected] {
 			t.Errorf("missing instance %q", expected)
 		}
+	}
+	if names["svc4"] {
+		t.Error("instance without a valid record was reported")
 	}
 }
 
